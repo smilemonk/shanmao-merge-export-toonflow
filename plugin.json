@@ -4,5 +4,5 @@
   "displayName": "合并导出视频",
   "author": "山猫",
   "github": "https://github.com/smilemonk/shanmao-merge-export-toonflow",
-  "description": "按画布视频节点顺序合并导出 MP4。轨道参数一致时流拷贝，异档经确认后可转码对齐。"
+  "description": "按画布视频节点顺序原样拼接导出 MP4。各段一致时直接流拷贝；片段有任何不同时弹窗列出差异，由人选择原样拼接或统一到某档，插件不自行决定。清单支持滚轮滚动。"
 }

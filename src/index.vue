@@ -1,12 +1,13 @@
 <template>
   <nodeSkeleton v-bind="nodeProps" class="shanmao-merge-export">
-    <div class="mergeExport" :class="{ resized }">
+    <!-- nowheel/nopan：面板上的滚轮留给列表滚动，拖拽不平移画布；交互控件加 nodrag 防止拖动节点 -->
+    <div class="mergeExport nopan nowheel" :class="{ resized }" @dblclick.stop>
       <!-- 头部统计 + 全选 -->
       <div class="headRow">
         <span class="headMain">
           <b>{{ readyList.length }}</b> 个视频 · 已选 <b>{{ checkedIds.length }}</b> 个
         </span>
-        <label class="opt">
+        <label class="opt nodrag">
           <input type="checkbox" :checked="allReadyChecked" @change="toggleAll" />
           <span>全选</span>
         </label>
@@ -14,7 +15,7 @@
       <div class="hintLine">按名称顺序合并</div>
 
       <!-- 视频清单 -->
-      <div class="list" :style="listMaxStyle">
+      <div class="list nodrag" :style="listMaxStyle">
         <div v-if="!videoNodes.length" class="empty">这张画布上没有带视频输出的节点</div>
         <div
           v-for="(item, idx) in videoNodes"
@@ -43,35 +44,60 @@
       <!-- 操作区 -->
       <div class="footRow">
         <button
-          class="runBtn"
+          class="runBtn nodrag"
           type="button"
           :disabled="busy || checkedReady.length < 2"
-          @click="runMerge(checkedReady.map(v => v.id))"
+          @click.stop="runMerge(checkedReady.map(v => v.id))"
         >
           {{ phase === "probing" ? "预检中…" : phase === "merging" ? "合并中…" : checkedReady.length < 2 ? `勾选至少 2 个（当前 ${checkedReady.length}）` : `合并导出 ${checkedReady.length} 个` }}
         </button>
-        <button v-if="busy" class="stopBtn" type="button" @click="stopRun">停止</button>
+        <button v-if="busy" class="stopBtn nodrag" type="button" @click.stop="stopRun">停止</button>
       </div>
 
       <!-- 状态 -->
       <div v-if="statusMsg" class="status" :class="{ err: phase === 'error' }">{{ statusMsg }}</div>
 
-      <!-- 参数不一致时的基准档选择 -->
-      <div v-if="transcodeGroups.length && transcodeOffer && !busy" class="tcGroups">
-        <button
-          v-for="g in transcodeGroups"
-          :key="g.key"
-          class="tcBtn"
-          type="button"
-          @click="applyAlignment(g.key)"
-        >
-          以 {{ g.short }} 为准 —— {{ g.count }} 段原样，{{ transcodeGroups.reduce((s, x) => s + x.count, 0) - g.count }} 段转码
-        </button>
-      </div>
-
       <!-- 结果预览 -->
-      <video v-if="previewUrl && phase !== 'merging'" class="preview" controls :src="previewUrl"></video>
+      <video v-if="previewUrl && phase !== 'merging'" class="preview nodrag" controls :src="previewUrl" @pointerdown.stop></video>
     </div>
+
+    <!-- 片段参数不一致时弹窗让人选：列出差异和每个选项的后果，不预选任何项 -->
+    <Teleport to="body">
+      <dialog ref="dialog" class="meDialog" aria-label="片段参数不一致，请选择处理方式" @cancel.prevent="cancelChoice" @click.self="cancelChoice">
+        <div v-if="choice" class="meBody">
+          <strong class="meTitle">片段参数不一致，需要你来决定怎么处理</strong>
+          <p class="meLead">每一项都选一个才会执行；选「原样」就一个字节都不动。</p>
+
+          <section v-if="choice.video.options.length" class="meSection">
+            <h4>画面</h4>
+            <ul class="meFacts">
+              <li v-for="g in choice.video.groups" :key="g.label">{{ g.label }}：{{ g.count }} 段</li>
+              <li v-if="choice.video.timeBase">时间基不同的段：{{ choice.video.timeBase }} 段（只影响计时，不影响画质）</li>
+            </ul>
+            <label v-for="o in choice.video.options" :key="o.id" class="meOption" :class="{ picked: picked.video === o.id, off: o.disabled }">
+              <input v-model="picked.video" type="radio" name="meVideo" :value="o.id" :disabled="o.disabled" />
+              <span>{{ o.label }}<small v-if="o.note">{{ o.note }}</small></span>
+            </label>
+          </section>
+
+          <section v-if="choice.audio.options.length" class="meSection">
+            <h4>音频</h4>
+            <ul class="meFacts">
+              <li v-for="g in choice.audio.groups" :key="g.label">{{ g.label }}：{{ g.count }} 段</li>
+            </ul>
+            <label v-for="o in choice.audio.options" :key="o.id" class="meOption" :class="{ picked: picked.audio === o.id, off: o.disabled }">
+              <input v-model="picked.audio" type="radio" name="meAudio" :value="o.id" :disabled="o.disabled" />
+              <span>{{ o.label }}<small v-if="o.note">{{ o.note }}</small></span>
+            </label>
+          </section>
+
+          <div class="meActions">
+            <button type="button" class="meCancel" @click="cancelChoice">取消</button>
+            <button type="button" class="meGo" :disabled="!ready" @click="confirmChoice">开始合并</button>
+          </div>
+        </div>
+      </dialog>
+    </Teleport>
   </nodeSkeleton>
 </template>
 
@@ -82,7 +108,11 @@ import { nodeSkeleton, useNode, z } from "@toonflow/nodes-scaffold/runtime";
 import { useNodePersistence } from "@toonflow/nodes-scaffold/nodeDocument";
 import type { BrowserFfmpegFactory } from "@toonflow/nodes-scaffold/nodeFfmpeg";
 import type { Node as FlowNode } from "@vue-flow/core";
-import { alignmentOptions, canvasFileName, concatList, inspectMedia, supportsAlignmentGeometry, workspacePath } from "./media";
+import {
+  alignmentOptions, audioGroups, canvasFileName, concatList, inspectMedia, planSegment, processedOk, resolutionSummary,
+  silenceWav, stepLabel, summarize, timeBases, unchanged, videoGroups, videoTarget, workspacePath,
+  type AudioTarget, type Group, type Profile,
+} from "./media";
 import { isNameCollision, publishExport } from "./publish";
 
 defineOptions({
@@ -195,13 +225,13 @@ const listMaxStyle = computed(() => {
 });
 
 function toggle(id: string) {
-  clearOffer();
+  cancelChoice();
   const next = new Set(checkedSet.value);
   next.has(id) ? next.delete(id) : next.add(id);
   checkedSet.value = next;
 }
 function toggleAll() {
-  clearOffer();
+  cancelChoice();
   const readyIds = new Set(readyList.value.map(v => v.id));
   const next = new Set(checkedSet.value);
   if (allReadyChecked.value) {
@@ -214,14 +244,25 @@ function toggleAll() {
 
 /* ---------------- 合并执行 ---------------- */
 
-type Phase = "idle" | "probing" | "merging" | "done" | "error";
+type Phase = "idle" | "probing" | "choose" | "merging" | "done" | "error";
 const phase = ref<Phase>("idle");
 const progress = ref(0);
 const statusMsg = ref("");
-const transcodeOffer = shallowRef<{ ids: string[]; urls: string[] }>();
-const transcodeGroups = ref<{ key: string; short: string; count: number }[]>([]);
 const abortRef = shallowRef<AbortController>();
 const busy = computed(() => Boolean(abortRef.value));
+
+/* ---------------- 参数不一致时的选择弹窗 ---------------- */
+
+interface Option { id: string; label: string; note?: string; disabled?: boolean }
+interface Section { groups: { label: string; count: number }[]; timeBase?: number; options: Option[] }
+interface Decision { video: string; audio: string }
+const RAW = "raw";
+const choice = shallowRef<{ ids: string[]; urls: string[]; video: Section; audio: Section }>();
+const picked = ref<{ video?: string; audio?: string }>({});
+const dialog = ref<HTMLDialogElement>();
+const ready = computed(() => Boolean(choice.value)
+  && (!choice.value?.video.options.length || Boolean(picked.value.video))
+  && (!choice.value?.audio.options.length || Boolean(picked.value.audio)));
 
 function setStatus(message: string, next: Phase) {
   statusMsg.value = message;
@@ -232,16 +273,79 @@ function formatDur(seconds: number | null) {
   return seconds == null ? "" : `${seconds.toFixed(1)}s`;
 }
 
-function clearOffer() {
-  if (!transcodeOffer.value) return;
-  transcodeOffer.value = undefined;
-  transcodeGroups.value = [];
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function cancelChoice() {
+  dialog.value?.close();
+  if (!choice.value) return;
+  choice.value = undefined;
+  picked.value = {};
   setStatus("", "idle");
 }
 
-function applyAlignment(key: string) {
-  const offer = transcodeOffer.value;
-  if (offer) void runMerge(offer.ids, { baseKey: key, expectedUrls: offer.urls });
+function confirmChoice() {
+  const current = choice.value;
+  if (!current || !ready.value) return;
+  dialog.value?.close();
+  choice.value = undefined;
+  void runMerge(current.ids, { decision: { video: picked.value.video ?? RAW, audio: picked.value.audio ?? RAW }, expectedUrls: current.urls });
+}
+
+/** 列出差异和每个选项的后果；不预选，不替人决定 */
+function buildChoice(parts: { item: VideoItem; profile: Profile }[], urls: string[]) {
+  const profiles = parts.map(part => part.profile);
+  const videos = videoGroups(profiles);
+  const audios = audioGroups(profiles);
+  const timeBase = timeBases(profiles).length > 1 ? parts.length : 0;
+  const silent = parts.filter(part => !part.profile.audio).length;
+  const codecDiffers = new Set(profiles.map(profile => profile.video.codec_name)).size > 1;
+  const resolutionDiffers = new Set(profiles.map(profile => `${profile.video.width}x${profile.video.height}`)).size > 1;
+  const fpsDiffers = new Set(profiles.map(profile => profile.video.r_frame_rate)).size > 1;
+  const headerNote = resolutionDiffers ? "各段保持各自分辨率；文件头只记录第一段的参数，部分播放器或剪辑软件可能显示异常" : "";
+  const video: Section = { groups: videos.map(group => ({ label: group.label, count: group.count })), timeBase, options: [] };
+  if (videos.length > 1 || timeBase) {
+    video.options.push({ id: RAW, label: "原样拼接，画面完全不动", disabled: codecDiffers,
+      note: codecDiffers ? "编码不同，无法原样放在同一条轨道"
+        : [headerNote, fpsDiffers ? "各段按各自帧率播放，成片为可变帧率" : "", timeBase ? "时间基不同，播放速度会出错" : ""].filter(Boolean).join("；") });
+    if (timeBase && !codecDiffers) video.options.push({ id: "remux", label: "画面数据不动，只无损对齐时间基", note: ["视频不重编码，一个字节不变", headerNote].filter(Boolean).join("；") });
+    for (const [index, group] of videos.entries()) {
+      if (videos.length < 2) break;
+      video.options.push({ id: `v${index}`, label: `统一为 ${group.label}`,
+        note: `这 ${group.count} 段原样，其余 ${parts.length - group.count} 段转码到这一档（重编码）` });
+    }
+  }
+  const audio: Section = { groups: [
+    ...audios.map(group => ({ label: group.label, count: group.count })),
+    ...(silent ? [{ label: "无音轨", count: silent }] : []),
+  ], options: [] };
+  if (audios.length > 1 || (silent && audios.length)) {
+    audio.options.push({ id: RAW, label: "原样拼接，音频完全不动", note: [
+      audios.length > 1 ? "参数不同的段声音速度会出错、可能音画不同步" : "",
+      silent ? "第一段若无音轨，后面各段的声音会丢失" : "",
+    ].filter(Boolean).join("；") });
+    for (const [index, group] of audios.entries()) {
+      audio.options.push({ id: `a${index}`, label: `统一为 ${group.label}`,
+        note: `这 ${group.count} 段音频原样，其余 ${parts.filter(part => part.profile.audio && audioGroups([part.profile])[0]?.key !== group.key).length} 段只重编码音频（画面不动）${silent ? `；无音轨的 ${silent} 段补静音` : ""}` });
+    }
+  }
+  choice.value = { ids: parts.map(part => part.item.id), urls, video, audio };
+  picked.value = {};
+}
+
+/** 弹窗里的选项编号对应到处理目标：raw 什么都不动；remux 只无损对齐时间基；v 序号统一到那一档 */
+function targetsFor(parts: { profile: Profile }[], decision: Decision) {
+  const profiles = parts.map(part => part.profile);
+  const videos = videoGroups(profiles);
+  const audios = audioGroups(profiles);
+  const index = (id: string) => Number(id.replace(/\D/g, ""));
+  const videoGroup = decision.video.startsWith("v") ? videos[index(decision.video)] : undefined;
+  const audioGroup = decision.audio.startsWith("a") ? audios[index(decision.audio)] : undefined;
+  if (decision.video.startsWith("v") && !videoGroup || decision.audio.startsWith("a") && !audioGroup) {
+    throw new Error("选择后源素材已变化，请重新预检");
+  }
+  return { video: decision.video === RAW ? undefined : videoTarget(parts[0].profile, videoGroup), audio: audioGroup?.value };
 }
 
 async function probe(ffmpeg: BrowserFfmpegFactory, path: string, signal: AbortSignal) {
@@ -253,9 +357,18 @@ async function probe(ffmpeg: BrowserFfmpegFactory, path: string, signal: AbortSi
   return inspectMedia(data);
 }
 
-async function runMerge(nodeIds: string[], options: { baseKey?: string; expectedUrls?: string[]; autoMajority?: boolean; signal?: AbortSignal } = {}) {
+/** 按计划处理一段：画面一致时视频流 copy，只改时间基、音频或补静音 */
+function processPart(ffmpeg: BrowserFfmpegFactory, source: string, options: string[], silencePath: string | undefined, target: string) {
+  let command = ffmpeg(source);
+  if (silencePath) command = command.input(silencePath);
+  return new Promise<void>((resolve, reject) => {
+    command.outputOptions(options).on("error", reject).on("end", () => resolve()).save(target);
+  });
+}
+
+async function runMerge(nodeIds: string[], options: { decision?: Decision; expectedUrls?: string[]; signal?: AbortSignal } = {}) {
   if (busy.value) return { error: "正在执行中" };
-  clearOffer();
+  cancelChoice();
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   abortRef.value = controller;
@@ -269,7 +382,7 @@ async function runMerge(nodeIds: string[], options: { baseKey?: string; expected
     const picked = nodeIds.map((id, i) => {
       const item = byId.get(id);
       if (!item?.url) throw new Error(`节点 ${item?.label ?? id} 没有可用的视频`);
-      if (options.expectedUrls && item.url !== options.expectedUrls[i]) throw new Error("选择基准档后源素材已变化，请重新预检");
+      if (options.expectedUrls && item.url !== options.expectedUrls[i]) throw new Error("选择后源素材已变化，请重新预检");
       return { ...item, path: workspacePath(item.url) };
     });
 
@@ -277,44 +390,48 @@ async function runMerge(nodeIds: string[], options: { baseKey?: string; expected
     setStatus("预检编码参数…", "probing");
     workspace = files.getWorkspaceFiles();
     const ffmpeg = await loadFfmpeg(signal);
-    const metadata = new Map<string, Awaited<ReturnType<typeof probe>>>();
-    const groups = new Map<string, { key: string; short: string; count: number }>();
-    const parts = [];
+    const metadata = new Map<string, Profile>();
+    const parts: { item: VideoItem & { path: string }; profile: Profile; path: string }[] = [];
     for (const item of picked) {
-      let profile;
+      let profile: Profile;
       try {
         profile = metadata.get(item.path) ?? await probe(ffmpeg, item.path, signal);
       } catch (error) {
-        throw new Error(`${item.label}：${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`${item.label}：${errorText(error)}`);
       }
       metadata.set(item.path, profile);
-      const group = groups.get(profile.key) ?? { key: profile.key, short: profile.short, count: 0 };
-      group.count++;
-      groups.set(profile.key, group);
       parts.push({ item, profile, path: item.path });
       progress.value = Math.round(parts.length / picked.length * 100);
     }
     durations.value = new Map(parts.map(({ item, profile }) => [item.url!, profile.duration]));
-    const profiles = [...groups.values()].sort((a, b) => b.count - a.count);
-    if (profiles.length > 1 && !options.baseKey && !options.autoMajority) {
-      const lines = parts.map(({ item, profile }) => `${item.label}：${profile.short}`).join("\n");
-      transcodeOffer.value = { ids: nodeIds.slice(), urls: picked.map(item => item.url!) };
-      transcodeGroups.value = profiles;
-      setStatus(`编码参数不一致，请选择基准档。\n${lines}`, "error");
-      return { error: "编码参数不一致", groups: profiles, details: lines };
-    }
 
-    const baseKey = options.baseKey ?? profiles[0].key;
-    const base = parts.find(part => part.profile.key === baseKey)?.profile;
-    if (!base) throw new Error("基准档已变化，请重新预检");
-    const different = parts.filter(part => part.profile.key !== baseKey);
-    if (different.some(part => Boolean(part.profile.audio) !== Boolean(base.audio))) {
-      throw new Error("有声与无声片段无法自动对齐，请选择音轨配置一致的片段");
+    // 片段完全一致就直接拼；有任何不同就弹窗让人选，不替人决定
+    const urls = picked.map(item => item.url!);
+    buildChoice(parts, urls);
+    const pending = choice.value!;
+    const needsChoice = pending.video.options.length || pending.audio.options.length;
+    if (needsChoice && !options.decision) {
+      dialog.value?.showModal();
+      setStatus("片段参数不一致，请在弹窗中选择处理方式", "choose");
+      const describe = (section: Section) => section.options.map(({ id, label, note, disabled }) => ({ id, label, note, disabled }));
+      return { error: "片段参数不一致，需要选择处理方式", choices: {
+        video: { groups: pending.video.groups, timeBase: pending.video.timeBase, options: describe(pending.video) },
+        audio: { groups: pending.audio.groups, options: describe(pending.audio) },
+      } };
     }
-    if (different.some(part => !supportsAlignmentGeometry(part.profile))) {
-      throw new Error("带旋转标记、非方形像素或 HDR 的异档片段暂不支持自动对齐");
-    }
-    const encoding = different.length ? alignmentOptions(base) : [];
+    choice.value = undefined;
+    const decision: Decision = options.decision ?? { video: RAW, audio: RAW };
+    const { video, audio } = targetsFor(parts, decision);
+    // 先定好每段的处理方式，参数不支持的在这一步就报出来，不会处理到一半才停
+    const steps = parts.map(part => {
+      const plan = planSegment(part.profile, video, audio);
+      try {
+        return { part, plan, options: unchanged(plan) ? [] : alignmentOptions(part.profile, plan, { video, audio }) };
+      } catch (error) {
+        throw new Error(`${part.item.label}：${errorText(error)}`);
+      }
+    });
+    const work = steps.filter(step => step.options.length);
 
     const root = "合并导出视频";
     const input = `${root}/input/${name}`;
@@ -329,23 +446,30 @@ async function runMerge(nodeIds: string[], options: { baseKey?: string; expected
     await workspace.mkdir(stageDir);
     stage = stageDir;
 
-    for (const [index, part] of different.entries()) {
+    // 需要补静音的段共用一个静音文件，长度取其中最长的一段
+    const silence = steps.filter(step => step.plan.audio === "silence");
+    const silencePath = silence.length ? `${stage}/silence.wav` : undefined;
+    if (silencePath) {
       signal.throwIfAborted();
-      setStatus(`转码对齐中 ${index + 1}/${different.length}：${part.item.label}`, "merging");
+      await workspace.write(silencePath, new Blob([silenceWav(Math.max(...silence.map(step => step.part.profile.duration)))], { type: "audio/wav" }));
+    }
+
+    for (const [index, step] of work.entries()) {
+      signal.throwIfAborted();
+      const { part, plan } = step;
+      setStatus(`处理 ${index + 1}/${work.length}：${stepLabel(plan)}${plan.video === "transcode" ? "" : "（视频不动）"} · ${part.item.label}`, "merging");
       const target = `${stage}/part-${index + 1}.mp4`;
-      await new Promise<void>((resolve, reject) => {
-        ffmpeg(part.path).outputOptions(encoding).on("error", reject).on("end", () => resolve()).save(target);
-      });
+      await processPart(ffmpeg, part.path, step.options, plan.audio === "silence" ? silencePath : undefined, target);
       const aligned = await probe(ffmpeg, target, signal);
-      if (aligned.key !== baseKey) throw new Error(`${part.item.label} 转码后仍未达到基准参数，未生成成片`);
+      if (!processedOk(part.profile, aligned, plan, video, audio)) throw new Error(`${part.item.label} 处理后未达到选定目标，未生成成片`);
       part.path = target;
-      progress.value = Math.round((index + 1) / different.length * 40);
+      progress.value = Math.round((index + 1) / work.length * 40);
     }
 
     const playlist = `${stage}/concat.txt`;
     const partial = `${stage}/output.mp4`;
     const total = parts.reduce((sum, part) => sum + part.profile.duration, 0);
-    const progressStart = different.length ? 40 : 0;
+    const progressStart = work.length ? 40 : 0;
     signal.throwIfAborted();
     await workspace.write(playlist, concatList(parts.map(part => part.path), 4), true);
     signal.throwIfAborted();
@@ -364,18 +488,22 @@ async function runMerge(nodeIds: string[], options: { baseKey?: string; expected
 
     const result = await probe(ffmpeg, partial, signal);
     const durationTolerance = Math.max(0.2, parts.length * 0.08);
-    if (Math.abs(result.duration - total) > durationTolerance || Boolean(result.audio) !== Boolean(base.audio)
-        || result.video.width !== base.video.width || result.video.height !== base.video.height || result.video.codec_name !== base.video.codec_name) {
+    // 选了原样就只核验时长；选了处理才核验是否达到选定目标
+    if (Math.abs(result.duration - total) > durationTolerance || decision.video !== RAW && !processedOk(parts[0].profile, result, steps[0].plan, video, audio)) {
       throw new Error("合并结果的轨道、尺寸或时长异常，未发布成片");
     }
     signal.throwIfAborted();
     const output = await publishExport(workspace, { root, input, name, partial }, concatList(picked.map(item => item.path), 3), signal);
     outputs.value.video = { dataType: "VIDEO", value: { url: output, mimeType: "video/mp4" } };
-    setStatus(`完成：${output} · ${formatDur(result.duration)}（${different.length ? `${different.length} 段已转码，其余原样` : "零转码"}）`, "done");
+    const resolutions = resolutionSummary(parts.map(part => part.profile));
+    setStatus(`完成：${output} · ${formatDur(result.duration)}（${summarize(steps.map(step => step.plan))}）${resolutions ? `\n成片含多种分辨率，各段保持原样：${resolutions}` : ""}`, "done");
     progress.value = 100;
-    return { output, total: result.duration, segments: parts.map(part => ({ nodeId: part.item.id, duration: part.profile.duration })) };
+    return {
+      output, total: result.duration, decision,
+      segments: steps.map(({ part, plan }) => ({ nodeId: part.item.id, duration: part.profile.duration, resolution: `${part.profile.video.width}x${part.profile.video.height}`, video: plan.video, audio: plan.audio })),
+    };
   } catch (error) {
-    const message = signal.aborted ? "已停止" : error instanceof Error ? error.message : String(error);
+    const message = signal.aborted ? "已停止" : errorText(error);
     setStatus(signal.aborted ? message : `合并失败：${message}`, "error");
     return { error: message };
   } finally {
@@ -421,14 +549,16 @@ nodeTools.register({
 
 nodeTools.register({
   name: "mergeExport",
-  description: "把视频节点当前输出的素材合并导出到「合并导出视频」目录，成片文件名 = 画布名 + 日期时间，每次导出为新文件不覆盖旧片。各段编码参数一致时流拷贝拼接；allowTranscode 为 true 且参数不一致时，自动以多数档为基准，把少数档转码对齐后合并。nodeIds 按传入顺序合并；不传则取当前勾选的节点，按名称序合并",
+  description: "把视频节点当前输出的素材原样拼接导出到「合并导出视频」目录，成片文件名 = 画布名 + 日期时间，每次导出为新文件不覆盖旧片。各段参数完全一致时直接流拷贝，不改动任何数据。片段参数有任何不同（分辨率、编码、帧率、音频参数、有声无声）时，插件不会自行决定怎么处理：返回 choices（画面和音频各自的分组、差异和可选项，每项都写明后果），同时在界面弹出选择窗口。必须由人类查看后做出选择，再把选项 id 传入 video / audio 重新调用；其中 id 为 \"raw\" 表示原样拼接。nodeIds 按传入顺序合并；不传则取当前勾选的节点，按名称序合并",
   parameters: z.strictObject({
     nodeIds: z.array(z.string().min(1)).min(2).optional().describe("参与合并的视频节点 ID，按数组顺序合并"),
-    allowTranscode: z.boolean().optional().describe("参数不一致时是否自动以多数档为基准转码对齐（默认 false，即不一致时返回各参数档信息并报错）"),
+    video: z.string().optional().describe("人类为画面选定的选项 id（来自上次返回的 choices.video.options），\"raw\" 表示原样拼接"),
+    audio: z.string().optional().describe("人类为音频选定的选项 id（来自上次返回的 choices.audio.options），\"raw\" 表示原样拼接"),
   }),
-  async execute({ nodeIds, allowTranscode }, { signal }) {
+  async execute({ nodeIds, video, audio }, { signal }) {
     const ids = nodeIds ?? checkedIds.value;
-    return runMerge(ids, { autoMajority: Boolean(allowTranscode), signal });
+    if (!video && !audio) return runMerge(ids, { signal });
+    return runMerge(ids, { decision: { video: video || RAW, audio: audio || RAW }, signal });
   },
 });
 </script>
@@ -455,9 +585,6 @@ nodeTools.register({
 .bar { height: 3px; flex: none; border-radius: 2px; background: var(--el-fill-color-dark); overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 2px; background: var(--el-color-primary, #409eff); transition: width 0.25s ease; }
 .footRow { display: flex; gap: 6px; flex: none; }
-.tcGroups { display: flex; flex-direction: column; gap: 4px; flex: none; }
-.tcBtn { width: 100%; min-height: 24px; border: 1px solid var(--el-color-primary); border-radius: 5px; background: var(--el-bg-color); color: var(--el-color-primary); font-size: 11px; line-height: 1.4; cursor: pointer; padding: 3px 6px; }
-.tcBtn:hover { background: var(--el-color-primary); color: #fff; }
 .runBtn { flex: 1; height: 26px; border: 0; border-radius: 5px; background: var(--el-color-primary, #409eff); color: #fff; font-size: 12px; cursor: pointer; }
 .runBtn:disabled { opacity: 0.5; cursor: not-allowed; }
 .stopBtn { width: 54px; height: 26px; border: 1px solid var(--el-border-color); border-radius: 5px; background: var(--el-bg-color); color: var(--el-text-color-regular); font-size: 12px; cursor: pointer; }
@@ -465,4 +592,28 @@ nodeTools.register({
 .status { font-size: 11px; line-height: 1.5; color: var(--el-text-color-secondary); word-break: break-all; white-space: pre-wrap; flex: none; }
 .status.err { color: #c0392b; }
 .preview { width: 100%; max-height: 140px; border-radius: 4px; background: #000; flex: none; }
+
+/* 参数不一致时的选择弹窗：列出差异与后果，不预选 */
+.meDialog { width: min(460px, 86vw); padding: 0; border: 1px solid var(--el-border-color, #dcdfe6); border-radius: 10px; background: var(--el-bg-color, #fff); color: var(--el-text-color-primary, #252525); font-size: 12px; }
+.meDialog::backdrop { background: #0006; }
+.meBody { padding: 16px; }
+.meTitle { display: block; color: var(--el-color-warning, #ad7317); font-size: 13px; }
+.meLead { margin: 6px 0 10px; color: var(--el-text-color-secondary, #777); }
+.meSection { margin-top: 10px; }
+.meSection h4 { margin: 0 0 4px; font-size: 12px; }
+.meFacts { margin: 0 0 6px; padding: 6px 10px; list-style: none; border-block: 1px solid var(--el-border-color-lighter, #eee); color: var(--el-text-color-regular, #555); }
+.meFacts li { padding: 2px 0; }
+.meOption { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; border: 1px solid var(--el-border-color-lighter, #eee); border-radius: 6px; cursor: pointer; }
+.meOption + .meOption { margin-top: 4px; }
+.meOption:hover { border-color: var(--el-color-primary); }
+.meOption.picked { border-color: var(--el-color-primary); background: var(--el-color-primary-light-9, #ecf5ff); }
+.meOption.off { opacity: 0.5; cursor: not-allowed; }
+.meOption input { flex: none; margin: 2px 0 0; cursor: pointer; }
+.meOption.off input { cursor: not-allowed; }
+.meOption small { display: block; margin-top: 2px; color: var(--el-text-color-secondary, #777); font-size: 11px; line-height: 1.4; }
+.meActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.meActions button { min-height: 28px; padding: 2px 12px; border-radius: 5px; font: inherit; cursor: pointer; }
+.meCancel { border: 1px solid var(--el-border-color, #dcdfe6); background: var(--el-bg-color, #fff); color: inherit; }
+.meGo { border: 0; background: var(--el-color-primary, #409eff); color: #fff; }
+.meGo:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>
