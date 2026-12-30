@@ -115,14 +115,24 @@ export function audioAligned(profile: Profile, target: AudioTarget) {
     && ticksPerSecond(audio.time_base) === target.sampleRate);
 }
 
-/** 各段时间基是否不同（原样拼接会导致播放速度错误）；返回不同的刻度数列表 */
-export function timeBases(profiles: Profile[]) {
-  const ticks = new Set<number>();
+/**
+ * 各段的差异：视频参数分组、音频参数分组、无声段数，以及视频/音频各自的时间基是否一致。
+ * 视频时间基和音频时间基本来就不相等（如 1/15360 与 1/48000），必须分开比，否则有任何音轨都会被误判为不同
+ */
+export function differences(profiles: Profile[]) {
+  const videoTicks = new Set<number>();
+  const audioTicks = new Set<number>();
+  let silent = 0;
   for (const { video, audio } of profiles) {
-    ticks.add(ticksPerSecond(video.time_base));
-    if (audio) ticks.add(ticksPerSecond(audio.time_base));
+    videoTicks.add(ticksPerSecond(video.time_base));
+    if (audio) audioTicks.add(ticksPerSecond(audio.time_base)); else silent++;
   }
-  return [...ticks].filter(Number.isFinite);
+  return {
+    videos: videoGroups(profiles),
+    audios: audioGroups(profiles),
+    timeBase: videoTicks.size > 1 || audioTicks.size > 1,
+    silent,
+  };
 }
 
 /** 画面处理目标：undefined = 原样不动；ticks = 无损对齐时间基；key = 统一到这一档 */

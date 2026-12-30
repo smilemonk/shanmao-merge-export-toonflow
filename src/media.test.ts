@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
-  alignmentOptions, audioAligned, audioGroups, canvasFileName, concatList, fpsLabel, inspectMedia, planSegment, processedOk,
-  resolutionSummary, silenceWav, summarize, timeBases, unchanged, videoGroups, videoTarget, workspacePath, type Profile,
+  alignmentOptions, audioAligned, audioGroups, canvasFileName, concatList, differences, fpsLabel, inspectMedia, planSegment,
+  processedOk, resolutionSummary, silenceWav, summarize, unchanged, videoGroups, videoTarget, workspacePath, type Profile,
 } from "./media";
 
 const video = { codec_type: "video", codec_name: "h264", width: 1280, height: 720, pix_fmt: "yuv420p",
@@ -24,16 +24,33 @@ test("画面按完整码流参数分组：分辨率、帧率、编码、profile 
   expect(fpsLabel("0/0")).toBe("");
 });
 
-test("音频按编码、采样率、声道分组；时间基差异单独检出", () => {
+test("音频按编码、采样率、声道分组；时间基差异单独检出，且视频与音频的时间基分开比", () => {
   const stereo = probe(), mono = probe([video, { ...audio, channels: 1 }]), silent = probe([video]);
   expect(audioGroups([stereo, stereo])).toHaveLength(1);
   expect(audioGroups([stereo, mono]).map(group => group.label)).toEqual(["aac 48kHz 立体声", "aac 48kHz 单声道"]);
   expect(audioGroups([stereo, mono])[0]).toMatchObject({ count: 1, value: { sampleRate: 48000, channels: 2 } });
   expect(audioGroups([silent, silent])).toEqual([]);
-  expect(timeBases([stereo, stereo])).toEqual([15360, 48000]);
-  expect(timeBases([stereo, probe([video, { ...audio, time_base: "1/96000" }])])).toEqual([15360, 48000, 96000]);
+  expect(differences([stereo, stereo, probe()])).toEqual({ videos: expect.any(Array), audios: expect.any(Array), timeBase: false, silent: 0 });
+  expect(differences([stereo, stereo]).videos).toHaveLength(1);
+  expect(differences([stereo, stereo, probe()]).audios).toHaveLength(1);
+  expect(differences([stereo, probe([video, { ...audio, time_base: "1/96000" }])]).timeBase).toBe(true);
+  expect(differences([stereo, probe([{ ...video, time_base: "1/90000" }, audio])]).timeBase).toBe(true);
+  expect(differences([silent, stereo]).silent).toBe(1);
   expect(audioAligned(probe(), { sampleRate: 48000, channels: 2 })).toBe(true);
   expect(audioAligned(probe([video, { ...audio, sample_rate: "44100", time_base: "1/44100" }]), { sampleRate: 48000, channels: 2 })).toBe(false);
+});
+
+test("回归：同一模型生成、带音轨、时长各异的素材完全一致，不得弹窗（视频时间基与音频时间基本来就不同）", () => {
+  const clips = [3, 5, 10].map(duration => inspectMedia({ streams: [video, audio], format: { duration } }));
+  const d = differences(clips);
+  expect(d.videos).toHaveLength(1);
+  expect(d.audios).toHaveLength(1);
+  expect(d.timeBase).toBe(false);
+  expect(d.silent).toBe(0);
+  // 与 index.vue 的弹窗条件一致：没有任何选项就直接拼接
+  const needsChoice = d.videos.length > 1 || d.audios.length > 1 || d.timeBase || (d.silent && d.audios.length > 0);
+  expect(Boolean(needsChoice)).toBe(false);
+  expect(clips.map(clip => planSegment(clip, undefined, undefined))).toEqual(clips.map(() => ({ video: "copy", audio: "none" })));
 });
 
 test("没有选择时什么都不动：画面、音频目标都为空则全部原样", () => {

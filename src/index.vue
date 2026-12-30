@@ -1,7 +1,8 @@
 <template>
   <nodeSkeleton v-bind="nodeProps" class="shanmao-merge-export">
-    <!-- nowheel/nopan：面板上的滚轮留给列表滚动，拖拽不平移画布；交互控件加 nodrag 防止拖动节点 -->
-    <div class="mergeExport nopan nowheel" :class="{ resized }" @dblclick.stop>
+    <!-- nowheel/nopan：面板上的滚轮留给列表滚动，拖拽不平移画布；交互控件加 nodrag 防止拖动节点。
+         不能拦 dblclick：宿主节点骨架靠双击把画布聚焦放大到这个节点 -->
+    <div class="mergeExport nopan nowheel" :class="{ resized }">
       <!-- 头部统计 + 全选 -->
       <div class="headRow">
         <span class="headMain">
@@ -109,8 +110,8 @@ import { useNodePersistence } from "@toonflow/nodes-scaffold/nodeDocument";
 import type { BrowserFfmpegFactory } from "@toonflow/nodes-scaffold/nodeFfmpeg";
 import type { Node as FlowNode } from "@vue-flow/core";
 import {
-  alignmentOptions, audioGroups, canvasFileName, concatList, inspectMedia, planSegment, processedOk, resolutionSummary,
-  silenceWav, stepLabel, summarize, timeBases, unchanged, videoGroups, videoTarget, workspacePath,
+  alignmentOptions, audioGroups, canvasFileName, concatList, differences, inspectMedia, planSegment, processedOk,
+  resolutionSummary, silenceWav, stepLabel, summarize, unchanged, videoGroups, videoTarget, workspacePath,
   type AudioTarget, type Group, type Profile,
 } from "./media";
 import { isNameCollision, publishExport } from "./publish";
@@ -293,18 +294,15 @@ function confirmChoice() {
   void runMerge(current.ids, { decision: { video: picked.value.video ?? RAW, audio: picked.value.audio ?? RAW }, expectedUrls: current.urls });
 }
 
-/** 列出差异和每个选项的后果；不预选，不替人决定 */
+/** 列出差异和每个选项的后果；不预选，不替人决定。完全一致的素材不会产生任何选项 */
 function buildChoice(parts: { item: VideoItem; profile: Profile }[], urls: string[]) {
   const profiles = parts.map(part => part.profile);
-  const videos = videoGroups(profiles);
-  const audios = audioGroups(profiles);
-  const timeBase = timeBases(profiles).length > 1 ? parts.length : 0;
-  const silent = parts.filter(part => !part.profile.audio).length;
+  const { videos, audios, timeBase, silent } = differences(profiles);
   const codecDiffers = new Set(profiles.map(profile => profile.video.codec_name)).size > 1;
   const resolutionDiffers = new Set(profiles.map(profile => `${profile.video.width}x${profile.video.height}`)).size > 1;
   const fpsDiffers = new Set(profiles.map(profile => profile.video.r_frame_rate)).size > 1;
   const headerNote = resolutionDiffers ? "各段保持各自分辨率；文件头只记录第一段的参数，部分播放器或剪辑软件可能显示异常" : "";
-  const video: Section = { groups: videos.map(group => ({ label: group.label, count: group.count })), timeBase, options: [] };
+  const video: Section = { groups: videos.map(group => ({ label: group.label, count: group.count })), timeBase: timeBase ? parts.length : 0, options: [] };
   if (videos.length > 1 || timeBase) {
     video.options.push({ id: RAW, label: "原样拼接，画面完全不动", disabled: codecDiffers,
       note: codecDiffers ? "编码不同，无法原样放在同一条轨道"
